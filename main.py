@@ -414,6 +414,14 @@ def test_connectivity(ip, port, timeout=2):
         return False
 
 # ============ HTTP Web 服务 ============
+CLIPBOARD_SECTION = """      <div style="margin-bottom:14px">
+        <button class="btn" id="clipSync">同步剪贴板</button>
+        <span id="clipStatus" role="status">发送文字或文件到主机，主机可用 ⌘V 粘贴</span>
+        <textarea hidden id="clipPaste" aria-label="粘贴文字或文件" style="width:100%;margin-top:10px" readonly placeholder="在此按 ⌘V 或 Ctrl+V，粘贴后立即发送"></textarea>
+        <progress hidden id="clipProgress" max="100" style="width:100%"></progress>
+      </div>
+"""
+
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -556,6 +564,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="label">{{MY_IP}}:{{TCP_PORT}} &middot; 接收目录: ./received/</div>
         </div>
       </div>
+{{CLIPBOARD_SECTION}}
       <div class="drop-zone" id="sendToHostZone">
         <div class="icon">📁</div>
         <p>拖拽文件到此处，或 <button class="btn btn-secondary" onclick="document.getElementById('sendToHostInput').click()">选择文件</button></p>
@@ -811,6 +820,97 @@ sendToHostZone.ondragover = (e) => { e.preventDefault(); sendToHostZone.classLis
 sendToHostZone.ondragleave = () => sendToHostZone.classList.remove('dragover');
 sendToHostZone.ondrop = (e) => { e.preventDefault(); sendToHostZone.classList.remove('dragover'); handleSendToHost(e.dataTransfer.files); };
 
+const clipButton = document.getElementById('clipSync');
+if (clipButton) {
+  const status = document.getElementById('clipStatus');
+  const paste = document.getElementById('clipPaste');
+  const progress = document.getElementById('clipProgress');
+  let busy = false;
+  let deadline = 0;
+
+  function updateButton() {
+    const seconds = Math.ceil((deadline - Date.now()) / 1000);
+    clipButton.disabled = busy || seconds > 0;
+    clipButton.textContent = seconds > 0 ? '同步剪贴板 (' + seconds + 's)' : '同步剪贴板';
+  }
+
+  function send(files, text) {
+    paste.hidden = true;
+    busy = true;
+    updateButton();
+    const blobs = files.length ? files : [new Blob([text])];
+    const meta = {
+      kind: files.length ? 'files' : 'text',
+      entries: blobs.map(b => ({name: b.name || 'clipboard', size: b.size}))
+    };
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/clipboard');
+    xhr.setRequestHeader('X-Clipboard-Password', encodeURIComponent(visitorPasswordValue()));
+    xhr.responseType = 'json';
+    progress.hidden = false;
+    progress.value = 0;
+    status.textContent = '正在上传…';
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) progress.value = 100 * e.loaded / e.total;
+      if (progress.value === 100) status.textContent = '正在写入主机剪贴板…';
+    };
+    xhr.onloadend = () => {
+      busy = false;
+      updateButton();
+      progress.hidden = true;
+      const result = xhr.response;
+      status.textContent = result?.success ? '同步成功，可在主机按 ⌘V 粘贴' :
+        result?.error || '同步失败，请检查网络连接';
+      showToast(status.textContent);
+      refreshReceived();
+    };
+    xhr.send(new Blob([JSON.stringify(meta), String.fromCharCode(10), ...blobs]));
+  }
+
+  paste.onpaste = event => {
+    event.preventDefault();
+    if (busy || paste.hidden) return;
+    const files = Array.from(event.clipboardData.files);
+    const text = event.clipboardData.getData('text/plain');
+    if (files.length || text) send(files, text);
+    else status.textContent = '未读取到文字或文件，请重新复制后粘贴';
+  };
+
+  clipButton.onclick = async () => {
+    if (busy || Date.now() < deadline) return;
+    deadline = Date.now() + 5000;
+    busy = true;
+    paste.hidden = true;
+    updateButton();
+    const timer = setInterval(() => {
+      updateButton();
+      if (Date.now() >= deadline) clearInterval(timer);
+    }, 250);
+    status.textContent = '正在读取剪贴板…';
+    try {
+      const items = await navigator.clipboard.read();
+      const files = [];
+      for (const item of items) {
+        const type = item.types.find(t => t.startsWith('image/'));
+        if (type) files.push(new File([await item.getType(type)], 'clipboard.' + type.split('/')[1]));
+      }
+      if (files.length) return send(files);
+      const plain = items.find(item => item.types.includes('text/plain'));
+      if (plain) {
+        const text = await (await plain.getType('text/plain')).text();
+        if (text) return send([], text);
+      }
+    } catch {
+      // LAN HTTP and some clipboard formats require a user paste event.
+    }
+    busy = false;
+    updateButton();
+    status.textContent = '请在下方按 ⌘V 或 Ctrl+V，粘贴后立即发送';
+    paste.hidden = false;
+    paste.focus();
+  };
+}
+
 function handleSendToHost(files) {
   for (const file of files) {
     uploadFileToHost(file);
@@ -966,7 +1066,7 @@ function refreshReceived() {
       const item = document.createElement('div');
       item.className = 'received-item';
       const size = f.size < 1024 ? f.size + ' B' : f.size < 1024*1024 ? (f.size/1024).toFixed(1) + ' KB' : (f.size/1024/1024).toFixed(1) + ' MB';
-      item.innerHTML = `<div class="name">${f.name}</div><div class="size">${size}</div>`;
+      item.innerHTML = `<div class="name">${escHtml(f.name)}</div><div class="size">${size}</div>`;
       list.appendChild(item);
     });
   });
@@ -1075,6 +1175,83 @@ loadFiles('');
 </body>
 </html>"""
 
+# Each request contains one JSON line followed by the raw blobs in order.
+def receive_clipboard(stream, length):
+    header = stream.readline(min(length, 65537))
+    if len(header) > 65536 or not header.endswith(b'\n'):
+        raise ValueError
+    meta = json.loads(header)
+    if not isinstance(meta, dict) or meta.get('kind') not in ('text', 'files'):
+        raise ValueError
+    entries = meta.get('entries')
+    if not isinstance(entries, list) or not entries:
+        raise ValueError
+    remaining = length - len(header)
+    for entry in entries:
+        if not isinstance(entry, dict) or type(entry.get('size')) is not int or entry['size'] < 0:
+            raise ValueError
+        remaining -= entry['size']
+        name = entry.get('name')
+        if not isinstance(name, str) or name in ('', '.', '..') or any(c in name for c in '/\\\0'):
+            raise ValueError
+    if remaining or (meta['kind'] == 'text' and len(entries) != 1):
+        raise ValueError
+
+    paths = []
+    try:
+        for entry in entries:
+            name = time.strftime('%H%M%S.txt') if meta['kind'] == 'text' else entry['name']
+            root, ext = os.path.splitext(name)
+            index = 0
+            while True:
+                path = os.path.abspath(os.path.join(RECV_DIR, name))
+                try:
+                    output = open(path, 'xb')
+                    break
+                except FileExistsError:
+                    index += 1
+                    name = f'{root}_{index}{ext}'
+            paths.append(path)
+            with output:
+                left = entry['size']
+                while left:
+                    chunk = stream.read(min(left, CHUNK_SIZE))
+                    if not chunk:
+                        raise ValueError
+                    output.write(chunk)
+                    left -= len(chunk)
+    except Exception:
+        for path in paths:
+            os.unlink(path)
+        raise
+    return meta['kind'], paths
+
+
+PASTEBOARD_SCRIPT = """
+ObjC.import('AppKit')
+function run(args) {
+    const board = $.NSPasteboard.generalPasteboard
+    const objects = $.NSMutableArray.alloc.init
+    if (args[0] === 'text') {
+        const value = $.NSString.alloc.initWithContentsOfFileEncodingError(args[1], $.NSUTF8StringEncoding, null)
+        if (!value) throw Error('Invalid UTF-8')
+        objects.addObject(value)
+    } else {
+        for (let i = 1; i < args.length; i++) objects.addObject($.NSURL.fileURLWithPath(args[i]))
+    }
+    board.clearContents
+    if (!board.writeObjects(objects)) throw Error('Pasteboard write failed')
+}
+"""
+pasteboard_lock = threading.Lock()
+
+
+def write_clipboard(kind, paths):
+    with pasteboard_lock:
+        subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', PASTEBOARD_SCRIPT,
+                        kind, *paths], check=True, timeout=15)
+
+
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -1140,6 +1317,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     '</div></div>'
                 )
             page = (HTML_PAGE
+                    .replace('{{CLIPBOARD_SECTION}}', '' if self.is_local_client() else CLIPBOARD_SECTION)
                     .replace('{{MY_NAME}}', HOSTNAME)
                     .replace('{{MY_NAME_CHAR}}', HOSTNAME[0].upper() if HOSTNAME else 'H')
                     .replace('{{MY_IP}}', MY_IP)
@@ -1337,6 +1515,33 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if self.path == '/api/clipboard':
+            from urllib.parse import unquote
+            password = self.headers.get('X-Clipboard-Password')
+            if password is None:
+                self.send_json({"success": False, "error": "缺少剪贴板请求头"}, status=400)
+                return
+            if not self.require_password(unquote(password)):
+                return
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if length <= 0:
+                    raise ValueError
+                kind, paths = receive_clipboard(self.rfile, length)
+            except ValueError:
+                self.send_json({"success": False, "error": "剪贴板数据无效或不完整"}, status=400)
+                return
+            except OSError:
+                self.send_json({"success": False, "error": "无法保存剪贴板文件"}, status=500)
+                return
+            try:
+                write_clipboard(kind, paths)
+            except (OSError, subprocess.SubprocessError):
+                self.send_json({"success": False, "error": "已保存到 received，但无法写入主机剪贴板"}, status=500)
+                return
+            self.send_json({"success": True})
+            return
+
         if self.path == '/api/upload_to_host':
             content_type = self.headers.get('Content-Type', '')
             if not content_type.startswith('multipart/form-data'):
