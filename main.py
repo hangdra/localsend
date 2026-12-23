@@ -9,7 +9,8 @@
 """
 
 import os, sys, json, time, socket, struct, threading, hashlib, re, subprocess, platform
-import html, hmac, secrets
+import html, hmac, secrets, tempfile, zipfile
+from urllib.parse import quote, unquote
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import socketserver
 
@@ -17,7 +18,7 @@ import socketserver
 HOSTNAME = socket.gethostname()
 DEVICE_ID = hashlib.md5(f"{HOSTNAME}-{os.getpid()}".encode()).hexdigest()[:8]
 BASE_PORT = 8085
-PORT_OFFSET = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+PORT_OFFSET = int(sys.argv[1]) if __name__ == '__main__' and len(sys.argv) > 1 else 0
 WEB_PORT = BASE_PORT + PORT_OFFSET * 3       # HTTP Web 界面
 TCP_PORT = BASE_PORT + PORT_OFFSET * 3 + 1   # TCP 文件传输
 UDP_PORT = BASE_PORT + PORT_OFFSET * 3 + 2   # UDP 发现广播
@@ -414,6 +415,25 @@ def test_connectivity(ip, port, timeout=2):
         return False
 
 # ============ HTTP Web 服务 ============
+HOST_SHARE = """
+  <div class="section">
+    <div class="section-title">共享本机剪贴板</div>
+    <p>在下方按 ⌘V 发布文字或文件。只共享这一次粘贴的内容，直到撤回或服务重启。未设密码时，局域网访客均可获取。</p>
+    <textarea id="publishPaste" style="width:100%;margin:12px 0" placeholder="点击这里，再按 ⌘V 立即共享" aria-label="粘贴并共享"></textarea>
+    <button class="btn btn-secondary" id="withdrawClip">撤回共享</button>
+    <span id="shareStatus" role="status"></span>
+  </div>
+"""
+
+VISITOR_SHARE = """
+  <div class="section">
+    <div class="section-title">接收主机剪贴板</div>
+    <button class="btn" id="pullClip">获取主机剪贴板</button>
+    <span id="shareStatus" role="status">文字自动复制，文件直接下载，多文件打包为 ZIP</span>
+    <textarea hidden readonly id="copyFallback" style="width:100%;margin-top:12px" aria-label="按 Ctrl+C 复制"></textarea>
+  </div>
+"""
+
 CLIPBOARD_SECTION = """      <div style="margin-bottom:14px">
         <button class="btn" id="clipSync">同步剪贴板</button>
         <span id="clipStatus" role="status">发送文字或文件到主机，主机可用 ⌘V 粘贴</span>
@@ -548,6 +568,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
   {{PASSWORD_SECTION}}
   {{VISITOR_SECTION}}
+  {{SHARE_SECTION}}
 
   <!-- 发送给本机（远程设备访问此网页时使用） -->
   <div class="section">
@@ -820,6 +841,103 @@ sendToHostZone.ondragover = (e) => { e.preventDefault(); sendToHostZone.classLis
 sendToHostZone.ondragleave = () => sendToHostZone.classList.remove('dragover');
 sendToHostZone.ondrop = (e) => { e.preventDefault(); sendToHostZone.classList.remove('dragover'); handleSendToHost(e.dataTransfer.files); };
 
+const shareStatus = document.getElementById('shareStatus');
+const publishPaste = document.getElementById('publishPaste');
+const pullClip = document.getElementById('pullClip');
+
+function clipboardBody(files, text) {
+  const blobs = files.length ? files : [new Blob([text])];
+  const meta = {
+    kind: files.length ? 'files' : 'text',
+    entries: blobs.map(b => ({name: b.name || 'clipboard', size: b.size}))
+  };
+  return new Blob([JSON.stringify(meta), String.fromCharCode(10), ...blobs]);
+}
+
+async function shareRequest(action, body) {
+  const response = await fetch('/api/clipboard/' + action, {
+    method: 'POST', body,
+    headers: {'X-Clipboard-Password': encodeURIComponent(visitorPasswordValue())}
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+
+if (publishPaste) {
+  const withdraw = document.getElementById('withdrawClip');
+  async function manageShare(action, body) {
+    publishPaste.disabled = withdraw.disabled = true;
+    shareStatus.textContent = '处理中…';
+    try {
+      const result = await shareRequest(action, body);
+      shareStatus.textContent = result.message;
+    } catch (error) {
+      shareStatus.textContent = error.message;
+    } finally {
+      publishPaste.disabled = withdraw.disabled = false;
+    }
+  }
+  publishPaste.onpaste = event => {
+    event.preventDefault();
+    const files = Array.from(event.clipboardData.files);
+    const text = event.clipboardData.getData('text/plain');
+    if (!files.length && !text) {
+      shareStatus.textContent = '未读取到文字或文件';
+      return;
+    }
+    manageShare('publish', clipboardBody(files, text));
+  };
+  withdraw.onclick = () => manageShare('withdraw');
+  manageShare('status');
+}
+
+if (pullClip) {
+  const fallback = document.getElementById('copyFallback');
+  pullClip.onclick = async () => {
+    pullClip.disabled = true;
+    fallback.hidden = true;
+    fallback.value = '';
+    shareStatus.textContent = '正在获取…';
+    const deadline = Date.now() + 5000;
+    const timer = setInterval(() => {
+      const left = Math.ceil((deadline - Date.now()) / 1000);
+      pullClip.textContent = '获取主机剪贴板' + (left > 0 ? ' (' + left + 's)' : '');
+      if (left <= 0) clearInterval(timer);
+    }, 200);
+    try {
+      const data = await shareRequest('pull');
+      if (data.url) {
+        const link = document.createElement('a');
+        link.href = data.url;
+        link.download = data.name;
+        link.click();
+        shareStatus.textContent = '已请求下载 ' + data.name + '，请查看 Chrome 下载列表';
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(data.text);
+      } catch {
+        fallback.value = data.text;
+        fallback.hidden = false;
+        fallback.focus();
+        fallback.select();
+        if (!document.execCommand('copy')) {
+          shareStatus.textContent = '文字已选中，请按 Ctrl+C 复制';
+          return;
+        }
+        fallback.hidden = true;
+        fallback.value = '';
+      }
+      shareStatus.textContent = '文字已复制，按 Ctrl+V 粘贴';
+    } catch (error) {
+      shareStatus.textContent = error.message;
+    } finally {
+      setTimeout(() => { pullClip.disabled = false; }, Math.max(0, deadline - Date.now()));
+    }
+  };
+}
+
 const clipButton = document.getElementById('clipSync');
 if (clipButton) {
   const status = document.getElementById('clipStatus');
@@ -838,11 +956,6 @@ if (clipButton) {
     paste.hidden = true;
     busy = true;
     updateButton();
-    const blobs = files.length ? files : [new Blob([text])];
-    const meta = {
-      kind: files.length ? 'files' : 'text',
-      entries: blobs.map(b => ({name: b.name || 'clipboard', size: b.size}))
-    };
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/clipboard');
     xhr.setRequestHeader('X-Clipboard-Password', encodeURIComponent(visitorPasswordValue()));
@@ -864,7 +977,7 @@ if (clipButton) {
       showToast(status.textContent);
       refreshReceived();
     };
-    xhr.send(new Blob([JSON.stringify(meta), String.fromCharCode(10), ...blobs]));
+    xhr.send(clipboardBody(files, text));
   }
 
   paste.onpaste = event => {
@@ -1176,7 +1289,7 @@ loadFiles('');
 </html>"""
 
 # Each request contains one JSON line followed by the raw blobs in order.
-def receive_clipboard(stream, length):
+def receive_clipboard(stream, length, folder=None):
     header = stream.readline(min(length, 65537))
     if len(header) > 65536 or not header.endswith(b'\n'):
         raise ValueError
@@ -1204,7 +1317,7 @@ def receive_clipboard(stream, length):
             root, ext = os.path.splitext(name)
             index = 0
             while True:
-                path = os.path.abspath(os.path.join(RECV_DIR, name))
+                path = os.path.abspath(os.path.join(folder or RECV_DIR, name))
                 try:
                     output = open(path, 'xb')
                     break
@@ -1252,6 +1365,43 @@ def write_clipboard(kind, paths):
                         kind, *paths], check=True, timeout=15)
 
 
+# Keep only the snapshot explicitly pasted on the host. Never expose live clipboard reads.
+share_lock = threading.Lock()
+shared_clip = None
+
+
+def make_snapshot(stream, length):
+    with tempfile.TemporaryDirectory() as folder:
+        kind, paths = receive_clipboard(stream, length, folder)
+        if kind == 'text':
+            with open(paths[0], encoding='utf-8', newline='') as source:
+                return {'text': source.read(), 'message': '已共享文字'}
+        if len(paths) == 1:
+            name = os.path.basename(paths[0])
+            source = open(paths[0], 'rb')
+        else:
+            name = 'clipboard.zip'
+            source = tempfile.TemporaryFile()
+            try:
+                with zipfile.ZipFile(source, 'w') as bundle:
+                    for path in paths:
+                        bundle.write(path, os.path.basename(path))
+                source.flush()
+            except Exception:
+                source.close()
+                raise
+        return {'file': source, 'name': name, 'message': f'已共享 {len(paths)} 个文件 · {name}',
+                'url': '/api/clipboard/download/' + secrets.token_urlsafe(32)}
+
+
+def replace_snapshot(snapshot):
+    global shared_clip
+    with share_lock:
+        old, shared_clip = shared_clip, snapshot
+        if old and 'file' in old:
+            old['file'].close()
+
+
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -1284,6 +1434,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self):
+        if self.path.startswith('/api/clipboard/download/'):
+            return self.download_snapshot()
         if self.path == '/':
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -1317,6 +1469,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     '</div></div>'
                 )
             page = (HTML_PAGE
+                    .replace('{{SHARE_SECTION}}', HOST_SHARE if self.is_local_client() else VISITOR_SHARE)
                     .replace('{{CLIPBOARD_SECTION}}', '' if self.is_local_client() else CLIPBOARD_SECTION)
                     .replace('{{MY_NAME}}', HOSTNAME)
                     .replace('{{MY_NAME_CHAR}}', HOSTNAME[0].upper() if HOSTNAME else 'H')
@@ -1514,7 +1667,70 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def handle_share(self, action):
+        password = self.headers.get('X-Clipboard-Password')
+        if password is None or (action != 'pull' and not self.is_local_client()):
+            self.send_json({'error': '无权操作主机共享'}, 403)
+            return
+        if not self.require_password(unquote(password)):
+            return
+        if action == 'publish':
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if length <= 0:
+                    raise ValueError
+                snapshot = make_snapshot(self.rfile, length)
+            except (ValueError, OSError, zipfile.LargeZipFile):
+                self.send_json({'error': '发布失败，请检查文件和可用空间'}, 400)
+                return
+            replace_snapshot(snapshot)
+        elif action == 'withdraw':
+            replace_snapshot(None)
+        elif action not in ('pull', 'status'):
+            self.send_error(404)
+            return
+        with share_lock:
+            snapshot = shared_clip
+        if action != 'pull':
+            self.send_json({'message': snapshot['message'] if snapshot else '当前未共享'})
+        elif not snapshot:
+            self.send_json({'error': '主机尚未共享，请先在主机页面粘贴内容'}, 404)
+        elif 'text' in snapshot:
+            self.send_json({'text': snapshot['text']})
+        else:
+            self.send_json({'name': snapshot['name'], 'url': snapshot['url']})
+
+    def download_snapshot(self):
+        # Duplicate the descriptor under lock so withdrawal can close the original.
+        with share_lock:
+            snapshot = shared_clip
+            if not snapshot or snapshot.get('url') != self.path:
+                self.send_error(404)
+                return
+            fd = os.dup(snapshot['file'].fileno())
+        try:
+            size = os.fstat(fd).st_size
+            self.send_response(200)
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(snapshot['name']))
+            self.send_header('Content-Length', str(size))
+            self.end_headers()
+            offset = 0
+            while offset < size:
+                data = os.pread(fd, CHUNK_SIZE, offset)
+                if not data:
+                    break
+                self.wfile.write(data)
+                offset += len(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            os.close(fd)
+
     def do_POST(self):
+        if self.path.startswith('/api/clipboard/'):
+            return self.handle_share(self.path[len('/api/clipboard/'):])
         if self.path == '/api/clipboard':
             from urllib.parse import unquote
             password = self.headers.get('X-Clipboard-Password')
@@ -1697,6 +1913,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             except OSError as e:
                 self.send_json({"success": False, "error": f"保存密码失败：{e}"}, status=500)
                 return
+            if TRANSFER_PASSWORD != new_password:
+                replace_snapshot(None)
             TRANSFER_PASSWORD = new_password
             self.send_json({"success": True, "password": TRANSFER_PASSWORD,
                             "enabled": bool(TRANSFER_PASSWORD)})
@@ -1734,7 +1952,10 @@ class RequestHandler(BaseHTTPRequestHandler):
     def send_json(self, data, status=200):
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
-        self.send_header('Access-Control-Allow-Origin', '*')
+        if self.path.startswith('/api/clipboard/'):
+            self.send_header('Cache-Control', 'no-store')
+        else:
+            self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
         self.wfile.write(json.dumps(data).encode('utf-8'))
 
