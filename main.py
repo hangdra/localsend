@@ -13,6 +13,13 @@ import html, hmac, secrets, tempfile, zipfile
 from urllib.parse import quote, unquote
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import socketserver
+import errno
+import shutil
+from collections import OrderedDict
+from email.message import Message
+from email.parser import BytesHeaderParser
+from email import policy
+from weakref import WeakValueDictionary
 
 # ============ 配置 ============
 HOSTNAME = socket.gethostname()
@@ -64,9 +71,9 @@ def password_matches(supplied, expected):
 # ============ 文件 SHA-256（带缓存） ============
 # 共享目录里的文件可能很大，哈希结果按 (路径, 大小, 修改时间) 缓存，
 # 并限制同时计算的线程数，避免多个文件同时哈希把 CPU 占满。
-sha_cache = {}                 # abspath -> (size, mtime_ns, hexdigest)
+sha_cache = OrderedDict()      # abspath -> (size, mtime_ns, hexdigest)
 sha_cache_lock = threading.Lock()
-sha_path_locks = {}            # abspath -> Lock，避免同一文件重复计算
+sha_path_locks = WeakValueDictionary()  # abspath -> Lock，避免同一文件重复计算
 sha_path_locks_lock = threading.Lock()
 sha_slots = threading.BoundedSemaphore(2)
 
@@ -78,6 +85,8 @@ def sha_cache_get(filepath):
         return None
     with sha_cache_lock:
         hit = sha_cache.get(filepath)
+        if hit:
+            sha_cache.move_to_end(filepath)
     if hit and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
         return hit[2]
     return None
@@ -116,9 +125,10 @@ def sha256_of_file(filepath, block_size=1024 * 1024):
         # 文件在计算过程中被修改则不写入缓存，下次重新计算
         if (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
             with sha_cache_lock:
-                if len(sha_cache) > 4096:
-                    sha_cache.clear()
                 sha_cache[filepath] = (after.st_size, after.st_mtime_ns, result)
+                sha_cache.move_to_end(filepath)
+                if len(sha_cache) > 4096:
+                    sha_cache.popitem(last=False)
         return result
 
 # ============ 网络工具 ============
@@ -1024,6 +1034,20 @@ if (clipButton) {
   };
 }
 
+// 本机上传与中转共用队列。
+const uploads = [];
+let activeUploads = 0;
+function startNextUpload() {
+  if (activeUploads >= 2 || !uploads.length) return;
+  const {xhr, form} = uploads.shift();
+  activeUploads++;
+  xhr.addEventListener('loadend', () => {
+    activeUploads--;
+    startNextUpload();
+  }, {once: true});
+  xhr.send(form);
+}
+
 function handleSendToHost(files) {
   for (const file of files) {
     uploadFileToHost(file);
@@ -1046,7 +1070,8 @@ function uploadFileToHost(file) {
 
   const form = new FormData();
   form.append('file', file);
-  form.append('password', visitorPasswordValue());
+  const password = visitorPasswordValue();
+  form.append('password', password);
 
   const xhr = new XMLHttpRequest();
   xhr.upload.onprogress = (e) => {
@@ -1074,7 +1099,7 @@ function uploadFileToHost(file) {
     } else {
       item.querySelector('.progress-status').textContent = '失败';
       item.querySelector('.progress-status').className = 'progress-status status-error';
-      showToast('服务器错误');
+      showToast(xhr.status === 401 ? '传输密码错误或未填写' : xhr.status === 503 ? '上传繁忙，请稍后重试' : '服务器错误');
     }
   };
   xhr.onerror = () => {
@@ -1083,7 +1108,9 @@ function uploadFileToHost(file) {
     showToast('网络错误');
   };
   xhr.open('POST', '/api/upload_to_host');
-  xhr.send(form);
+  xhr.setRequestHeader('X-Upload-Password', encodeURIComponent(password));
+  uploads.push({xhr, form});
+  startNextUpload();
 }
 
 // ========== 发送给其他主机 ==========
@@ -1155,7 +1182,7 @@ function uploadFile(file, targetIP, targetPort, targetPassword) {
     } else {
       item.querySelector('.progress-status').textContent = '失败';
       item.querySelector('.progress-status').className = 'progress-status status-error';
-      showToast('服务器错误');
+      showToast(xhr.status === 401 ? '传输密码错误或未填写' : xhr.status === 503 ? '上传繁忙，请稍后重试' : '服务器错误');
     }
   };
   xhr.onerror = () => {
@@ -1164,7 +1191,8 @@ function uploadFile(file, targetIP, targetPort, targetPassword) {
     showToast('网络错误，请检查IP和端口');
   };
   xhr.open('POST', '/api/send');
-  xhr.send(form);
+  uploads.push({xhr, form});
+  startNextUpload();
 }
 
 function refreshReceived() {
@@ -1400,6 +1428,112 @@ def replace_snapshot(snapshot):
         old, shared_clip = shared_clip, snapshot
         if old and 'file' in old:
             old['file'].close()
+
+
+upload_slots = threading.BoundedSemaphore(4)
+
+
+def stream_upload(stream, headers, output):
+    """读取浏览器单文件表单，只缓存分块、跨块分隔符和有限的字段。"""
+    content = Message()
+    content['Content-Type'] = headers.get('Content-Type', '')
+    boundary = content.get_boundary()
+    if content.get_content_type() != 'multipart/form-data' or not boundary or len(boundary) > 70:
+        raise ValueError
+    marker = b'--' + boundary.encode('ascii')
+    delimiter = re.compile(rb'\r\n' + re.escape(marker) + rb'(\r\n|--)')
+    remaining = int(headers.get('Content-Length', 0))
+    buffer = bytearray()
+
+    def fill():
+        nonlocal remaining
+        if remaining <= 0:
+            raise ValueError
+        chunk = stream.read(min(CHUNK_SIZE, remaining))
+        if not chunk:
+            raise ValueError
+        remaining -= len(chunk)
+        buffer.extend(chunk)
+
+    while len(buffer) < len(marker) + 2:
+        fill()
+    if not buffer.startswith(marker + b'\r\n'):
+        raise ValueError
+    del buffer[:len(marker) + 2]
+    fields = {}
+    while True:
+        while (end := buffer.find(b'\r\n\r\n')) < 0:
+            if len(buffer) > 16384:
+                raise ValueError
+            fill()
+        if end > 16384:
+            raise ValueError
+        part = BytesHeaderParser(policy=policy.default).parsebytes(bytes(buffer[:end]))
+        del buffer[:end + 4]
+        key = part.get_param('name', header='content-disposition')
+        if key not in ('file', 'target_ip', 'target_port', 'password') or key in fields:
+            raise ValueError
+        if key == 'file':
+            name = os.path.basename(part.get_filename() or 'unnamed')
+            if name in ('', '.', '..') or '\0' in name:
+                raise ValueError
+            fields[key] = name
+        while True:
+            match = delimiter.search(buffer)
+            if match:
+                if key == 'file':
+                    output.write(buffer[:match.start()])
+                else:
+                    if match.start() > 8192:
+                        raise ValueError
+                    fields[key] = buffer[:match.start()].decode('utf-8')
+                final = match.group(1) == b'--'
+                del buffer[:match.end()]
+                break
+            if key == 'file':
+                # 保留可能横跨下一块的 CRLF、边界和结尾标记。
+                count = len(buffer) - (len(marker) + 3)
+                if count > 0:
+                    output.write(buffer[:count])
+                    del buffer[:count]
+            elif len(buffer) > 8192 + len(marker) + 4:
+                raise ValueError
+            fill()
+        if final:
+            if remaining + len(buffer) > 2 or 'file' not in fields:
+                raise ValueError
+            while remaining:
+                fill()
+            if buffer not in (b'', b'\r\n'):
+                raise ValueError
+            return fields
+
+
+def publish_upload(path, name):
+    """同一文件系统内原子发布，不覆盖并发上传的同名文件。"""
+    root, ext = os.path.splitext(name)
+    index = 0
+    while True:
+        candidate = f'{root}_{index}{ext}' if index else name
+        try:
+            dest = os.path.join(RECV_DIR, candidate)
+            try:
+                os.link(path, dest)
+            except OSError as exc:
+                # FAT/exFAT 等文件系统不支持硬链接，仍须独占创建目标。
+                if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS) and getattr(exc, 'winerror', None) != 1:
+                    raise
+                with open(path, 'rb') as source:
+                    output = open(dest, 'xb')
+                    try:
+                        with output:
+                            shutil.copyfileobj(source, output, CHUNK_SIZE)
+                    except Exception:
+                        os.unlink(dest)
+                        raise
+            return candidate
+        except FileExistsError:
+            index += 1
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
@@ -1728,6 +1862,46 @@ class RequestHandler(BaseHTTPRequestHandler):
         finally:
             os.close(fd)
 
+    def handle_upload(self):
+        local = self.path == '/api/upload_to_host'
+        password = self.headers.get('X-Upload-Password')
+        if local and password is not None and not self.require_password(unquote(password)):
+            return
+        if not upload_slots.acquire(blocking=False):
+            self.send_json({"success": False, "error": "上传繁忙，请稍后重试"}, status=503)
+            return
+        try:
+            # HTTP/1.0 每次只处理一个请求，避免停滞的客户端长期占用上传名额。
+            if getattr(self, 'connection', None) is not None:
+                self.connection.settimeout(60)
+            with tempfile.TemporaryDirectory(dir=RECV_DIR, prefix='.upload-') as folder:
+                path = os.path.join(folder, 'data')
+                with open(path, 'xb') as output:
+                    fields = stream_upload(self.rfile, self.headers, output)
+                    size = output.tell()
+                name = fields['file']
+                supplied = fields.get('password', '')
+                if local:
+                    # 兼容旧页面把密码放在文件之后的表单。
+                    if not self.require_password(supplied if password is None else unquote(password)):
+                        return
+                    actual = publish_upload(path, name)
+                    self.send_json({"success": True, "filename": actual, "size": size})
+                else:
+                    target = fields.get('target_ip')
+                    port = int(fields.get('target_port', '0'))
+                    if not target or not 0 < port <= 65535:
+                        raise ValueError
+                    success, error = send_file(path, target, port, filename=name, password=supplied)
+                    self.send_json({"success": True, "filename": name} if success else
+                                   {"success": False, "error": error or "发送失败"})
+        except ValueError:
+            self.send_json({"success": False, "error": "上传参数无效或数据不完整"}, status=400)
+        except OSError:
+            self.send_json({"success": False, "error": "无法保存或转发文件"}, status=500)
+        finally:
+            upload_slots.release()
+
     def do_POST(self):
         if self.path.startswith('/api/clipboard/'):
             return self.handle_share(self.path[len('/api/clipboard/'):])
@@ -1758,132 +1932,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_json({"success": True})
             return
 
-        if self.path == '/api/upload_to_host':
-            content_type = self.headers.get('Content-Type', '')
-            if not content_type.startswith('multipart/form-data'):
-                self.send_error(400)
-                return
-
-            boundary = content_type.split('boundary=')[1].strip()
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length)
-
-            parts = body.split(b'--' + boundary.encode())
-            file_data = None
-            original_filename = 'unnamed'
-            supplied_password = ''
-
-            for part in parts:
-                if b'Content-Disposition' not in part:
-                    continue
-                if b'name="file"' in part:
-                    fn_match = re.search(rb'filename="([^"]*)"', part)
-                    if fn_match:
-                        try:
-                            original_filename = fn_match.group(1).decode('utf-8')
-                        except:
-                            original_filename = fn_match.group(1).decode('latin-1')
-
-                    header_end = part.find(b'\r\n\r\n')
-                    if header_end > 0:
-                        file_data = part[header_end + 4:]
-                        if file_data.endswith(b'\r\n'):
-                            file_data = file_data[:-2]
-                elif b'name="password"' in part:
-                    header_end = part.find(b'\r\n\r\n')
-                    if header_end > 0:
-                        supplied_password = part[header_end + 4:].rstrip(b'\r\n').decode('utf-8', errors='replace')
-
-            if not self.require_password(supplied_password):
-                return
-
-            if file_data:
-                safe_name = os.path.basename(original_filename) if original_filename else f"upload_{int(time.time())}"
-                if not safe_name:
-                    safe_name = f"upload_{int(time.time())}"
-
-                filepath = os.path.join(RECV_DIR, safe_name)
-                if os.path.exists(filepath):
-                    name_part, ext_part = os.path.splitext(safe_name)
-                    counter = 1
-                    while os.path.exists(filepath):
-                        new_name = f"{name_part}_{counter}{ext_part}"
-                        filepath = os.path.join(RECV_DIR, new_name)
-                        counter += 1
-
-                try:
-                    with open(filepath, 'wb') as f:
-                        f.write(file_data)
-                    actual_name = os.path.basename(filepath)
-                    print(f"[本机接收] {actual_name} ({len(file_data)} bytes) from {self.client_address[0]}")
-                    self.send_json({"success": True, "filename": actual_name, "size": len(file_data)})
-                except Exception as e:
-                    self.send_json({"success": False, "error": str(e)})
-            else:
-                self.send_json({"success": False, "error": "未找到文件数据"})
-
-        elif self.path == '/api/send':
-            content_type = self.headers.get('Content-Type', '')
-            if not content_type.startswith('multipart/form-data'):
-                self.send_error(400)
-                return
-
-            boundary = content_type.split('boundary=')[1].strip()
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length)
-
-            parts = body.split(b'--' + boundary.encode())
-            file_data = None
-            original_filename = None
-            target_ip = None
-            target_port = None
-            target_password = ''
-
-            for part in parts:
-                if b'Content-Disposition' not in part:
-                    continue
-                if b'name="file"' in part:
-                    fn_match = re.search(rb'filename="([^"]*)"', part)
-                    if fn_match:
-                        try:
-                            original_filename = fn_match.group(1).decode('utf-8')
-                        except:
-                            original_filename = fn_match.group(1).decode('latin-1')
-                    header_end = part.find(b'\r\n\r\n')
-                    if header_end > 0:
-                        file_data = part[header_end + 4:]
-                        if file_data.endswith(b'\r\n'):
-                            file_data = file_data[:-2]
-                elif b'name="target_ip"' in part:
-                    header_end = part.find(b'\r\n\r\n')
-                    if header_end > 0:
-                        target_ip = part[header_end + 4:].rstrip(b'\r\n').decode('utf-8')
-                elif b'name="target_port"' in part:
-                    header_end = part.find(b'\r\n\r\n')
-                    if header_end > 0:
-                        target_port = int(part[header_end + 4:].rstrip(b'\r\n').decode('utf-8'))
-                elif b'name="password"' in part:
-                    header_end = part.find(b'\r\n\r\n')
-                    if header_end > 0:
-                        target_password = part[header_end + 4:].rstrip(b'\r\n').decode('utf-8', errors='replace')
-
-            if file_data and target_ip and target_port:
-                tmp_path = os.path.join(RECV_DIR, f'.tmp_{int(time.time()*1000)}')
-                with open(tmp_path, 'wb') as f:
-                    f.write(file_data)
-
-                success, error = send_file(tmp_path, target_ip, target_port,
-                                           filename=original_filename,
-                                           password=target_password)
-                os.remove(tmp_path)
-
-                if success:
-                    self.send_json({"success": True,
-                                    "filename": os.path.basename(original_filename) if original_filename else None})
-                else:
-                    self.send_json({"success": False, "error": error or "发送失败"})
-            else:
-                self.send_json({"success": False, "error": "参数缺失"})
+        if self.path in ('/api/upload_to_host', '/api/send'):
+            return self.handle_upload()
 
         elif self.path == '/api/password':
             if not self.is_local_client():
